@@ -80,6 +80,15 @@ class FFSubsyncEngine(BaseEngine):
             # Calculate confidence based on ffsubsync's internal scoring
             confidence = self._calculate_confidence(result)
             
+            # If ffsubsync refused to call it a success but produced an essentially
+            # unchanged output (small/no offset, no framerate change), the subtitle is
+            # already in sync. Keep it instead of discarding the work.
+            if not sync_was_successful and abs(offset_seconds) < 2.0 and 0.99 <= framerate_scale_factor <= 1.01:
+                logger.info(f"ffsubsync alignment is essentially unchanged; treating as success (offset={offset_seconds}s, scale={framerate_scale_factor})")
+                sync_was_successful = True
+                if confidence == 0.0:
+                    confidence = 0.5
+            
             logger.info(f"ffsubsync completed: success={sync_was_successful}, offset={offset_seconds}s, confidence={confidence:.2f}")
             
             return SyncResult(

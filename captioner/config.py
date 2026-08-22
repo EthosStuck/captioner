@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import List, Optional
 from dataclasses import dataclass, asdict
@@ -33,6 +34,9 @@ class Config:
     
     # Subtitle providers to use
     providers: Optional[List[str]] = None
+    
+    # DeepL API key for machine-translation fallback
+    deepl_api_key: Optional[str] = None
     
     def __post_init__(self):
         if self.languages is None:
@@ -86,3 +90,7 @@ class Config:
         if override_languages:
             return override_languages
         return self.languages
+    
+    def get_deepl_api_key(self) -> Optional[str]:
+        """Return the DeepL API key, preferring environment variable over config file."""
+        return os.environ.get("DEEPL_API_KEY") or self.deepl_api_key

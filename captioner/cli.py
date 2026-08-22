@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 from datetime import datetime
 
 from .engines import FFSubsyncEngine
@@ -14,6 +14,7 @@ from .confidence import ConfidenceAnalyzer
 from .report import ReportGenerator
 from .downloader import SubtitleDownloader
 from .config import Config
+from .translator import DeepLTranslator
 
 
 def _color(text: str, code: str) -> str:
@@ -94,9 +95,17 @@ def _subtitle_exists(video_path: Path, language: str) -> bool:
 def _find_existing_subtitle(video_path: Path, language: str) -> Optional[Path]:
     """Find the existing subtitle file for a video and language."""
     variants = {
-        'eng': [f'.{language}.srt', '.en.srt', '.eng.srt'],
+        'eng': [f'.{language}.srt', '.en.srt', '.eng.srt',
+                f'.{language}.ass', '.en.ass', '.eng.ass',
+                f'.{language}.ssa', '.en.ssa', '.eng.ssa'],
         'zho': [f'.{language}.srt', '.zh.srt', '.zho.srt', '.zho-Hans.srt', '.zho-Hant.srt',
-                '.chs.srt', '.cht.srt', '.chs_en.srt', '.cht_en.srt'],
+                '.chs.srt', '.cht.srt', '.chs_en.srt', '.cht_en.srt',
+                f'.{language}.auto.srt', '.zh.auto.srt', '.zho.auto.srt', '.zho-Hans.auto.srt', '.zho-Hant.auto.srt',
+                '.chs.auto.srt', '.cht.auto.srt', '.chs_en.auto.srt', '.cht_en.auto.srt',
+                f'.{language}.ass', '.zh.ass', '.zho.ass', '.zho-Hans.ass', '.zho-Hant.ass',
+                '.chs.ass', '.cht.ass', '.chs_en.ass', '.cht_en.ass',
+                f'.{language}.ssa', '.zh.ssa', '.zho.ssa', '.zho-Hans.ssa', '.zho-Hant.ssa',
+                '.chs.ssa', '.cht.ssa', '.chs_en.ssa', '.cht_en.ssa'],
     }
     for variant in variants.get(language, [f'.{language}.srt']):
         sub_path = video_path.with_suffix(variant)
@@ -107,7 +116,7 @@ def _find_existing_subtitle(video_path: Path, language: str) -> Optional[Path]:
 
 def _sync_marker_path(subtitle_path: Path) -> Path:
     """Path to the sidecar marker indicating a subtitle has been synced."""
-    return subtitle_path.with_suffix('.srt.synced')
+    return subtitle_path.with_suffix(subtitle_path.suffix + '.synced')
 
 
 def _is_already_synced(subtitle_path: Path) -> bool:
@@ -121,12 +130,30 @@ def _mark_as_synced(subtitle_path: Path):
     marker.write_text(f"synced_at={datetime.now().isoformat()}\n")
 
 
-def _process_video(video_path: Path, languages: List[str], args, config, downloader, engine):
+def _machine_marker_path(subtitle_path: Path) -> Path:
+    """Path to the sidecar marker indicating a subtitle is machine-translated."""
+    return subtitle_path.with_suffix(subtitle_path.suffix + '.machine-translated')
+
+
+def _is_machine_translated(subtitle_path: Path) -> bool:
+    """Return True if the subtitle is a machine-translation fallback."""
+    return _machine_marker_path(subtitle_path).exists()
+
+
+def _mark_as_machine_translated(subtitle_path: Path):
+    """Mark a subtitle file as a machine-translation fallback."""
+    marker = _machine_marker_path(subtitle_path)
+    marker.write_text(f"machine_translated_at={datetime.now().isoformat()}\n")
+
+
+def _process_video(video_path: Path, languages: List[str], args, config, downloader, engine, translator=None):
     """Download and sync missing subtitles for a single video."""
     show_progress = args.debug and not args.no_progress
     statuses = []
     
     for language in languages:
+        if not args.debug:
+            print(f"→ {video_path.name}: {language}", flush=True)
         existing_path = _find_existing_subtitle(video_path, language)
         
         # If a synced subtitle already exists, skip it unless force
@@ -137,6 +164,7 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
         # If a pre-existing subtitle exists but is not synced, sync it in place
         if existing_path and (args.force or not _is_already_synced(existing_path)):
             from tempfile import mkstemp
+            output_path = existing_path.with_suffix('.srt')
             fd, temp_path = mkstemp(suffix='.srt', dir=str(existing_path.parent))
             os.close(fd)
             temp_output = Path(temp_path)
@@ -154,15 +182,19 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
                 if result.success:
                     # Remove old marker if present (it will be recreated below)
                     _sync_marker_path(existing_path).unlink(missing_ok=True)
-                    temp_output.replace(existing_path)
-                    _mark_as_synced(existing_path)
-                    statuses.append((language, 'synced', existing_path))
+                    if existing_path != output_path:
+                        existing_path.unlink(missing_ok=True)
+                    temp_output.replace(output_path)
+                    _mark_as_synced(output_path)
+                    statuses.append((language, 'synced', output_path))
                 else:
-                    temp_output.unlink(missing_ok=True)
-                    statuses.append((language, 'sync_failed', existing_path))
-            except Exception:
+                    statuses.append((language, 'sync_failed', output_path))
+            except KeyboardInterrupt:
+                print(_yellow("\n⚠ Interrupted during sync"))
                 temp_output.unlink(missing_ok=True)
                 raise
+            finally:
+                temp_output.unlink(missing_ok=True)
             continue
         
         # Download subtitle for this language
@@ -175,28 +207,56 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
         )
         
         if not downloaded:
+            # Fallback: machine-translate from an existing English subtitle
+            if translator is not None and language in ('zho', 'zh', 'zho-Hans', 'zho-Hant'):
+                eng_sub = _find_existing_subtitle(video_path, 'eng')
+                if eng_sub is None:
+                    eng_sub = _find_existing_subtitle(video_path, 'en')
+                if eng_sub is not None and eng_sub.suffix.lower() == '.srt':
+                    auto_path = video_path.with_suffix(f'.{language}.auto.srt')
+                    try:
+                        translator.translate_srt(eng_sub, auto_path)
+                        _mark_as_synced(auto_path)
+                        _mark_as_machine_translated(auto_path)
+                        statuses.append((language, 'translated', auto_path))
+                        continue
+                    except Exception as e:
+                        logger.error(f"Translation failed for {video_path.name}: {e}")
             statuses.append((language, 'not_found', None))
             continue
         
         subtitle_path, lang_code = downloaded[0]
         output_path = video_path.with_suffix(f'.{lang_code}.srt')
+        fd, temp_path = tempfile.mkstemp(suffix='.srt', dir=str(output_path.parent))
+        os.close(fd)
+        temp_output = Path(temp_path)
         
         # Sync the downloaded subtitle
-        result = engine.sync(
-            reference_path=video_path,
-            subtitle_path=subtitle_path,
-            output_path=output_path,
-            progress_handler=progress_handler if show_progress else None,
-            max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
-            vad=args.vad or config.vad,
-        )
+        try:
+            result = engine.sync(
+                reference_path=video_path,
+                subtitle_path=subtitle_path,
+                output_path=temp_output,
+                progress_handler=progress_handler if show_progress else None,
+                max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
+                vad=args.vad or config.vad,
+            )
+        except KeyboardInterrupt:
+            print(_yellow("\n⚠ Interrupted during sync"))
+            temp_output.unlink(missing_ok=True)
+            raise
+        except Exception:
+            temp_output.unlink(missing_ok=True)
+            raise
         
         if result.success:
+            temp_output.replace(output_path)
             if subtitle_path != output_path:
-                subtitle_path.unlink()
+                subtitle_path.unlink(missing_ok=True)
             _mark_as_synced(output_path)
             statuses.append((lang_code, 'synced', output_path))
         else:
+            temp_output.unlink(missing_ok=True)
             statuses.append((lang_code, 'sync_failed', None))
     
     return statuses
@@ -215,6 +275,8 @@ def _print_status(video_path: Path, statuses: List[Tuple[str, str, Optional[Path
             status_parts.append(_yellow(f"{lang} not found"))
         elif status == 'sync_failed':
             status_parts.append(_red(f"{lang} sync failed"))
+        elif status == 'translated':
+            status_parts.append(_yellow(f"{lang} auto"))
         else:
             status_parts.append(_red(f"{lang} {status}"))
     
@@ -337,14 +399,29 @@ def main_command(args):
             print(_red("✗ Error: ffsubsync is not installed. Install with: pip install ffsubsync"))
             return 1
         
+        # Initialize DeepL translator if --translate is requested and an API key is available
+        translator = None
+        if args.translate:
+            deepl_key = config.get_deepl_api_key()
+            if deepl_key:
+                translator = DeepLTranslator(deepl_key)
+            else:
+                print(_yellow("⚠ --translate specified but DEEPL_API_KEY is not set"))
+        
         # Get effective languages
         languages = config.get_effective_languages(args.languages)
         
         # Determine videos to process
         if video_path.is_dir():
-            video_files = sorted([p for p in video_path.rglob('*.mp4')])
+            video_exts = {'.mp4', '.m4v', '.mkv', '.avi', '.mov', '.ts'}
+            def _is_hidden_path(p: Path) -> bool:
+                return any(part.startswith('.') for part in p.parts)
+            video_files = sorted([
+                p for p in video_path.rglob('*')
+                if p.suffix.lower() in video_exts and not _is_hidden_path(p)
+            ])
             if not video_files:
-                print(_yellow("No MP4 files found in directory"))
+                print(_yellow("No video files found in directory"))
                 return 0
         else:
             video_files = [video_path]
@@ -355,7 +432,7 @@ def main_command(args):
             if args.debug:
                 logger.info(f"Processing: {current_video}")
             
-            statuses = _process_video(current_video, languages, args, config, downloader, engine)
+            statuses = _process_video(current_video, languages, args, config, downloader, engine, translator)
             _print_status(current_video, statuses)
             
             # If any failed, mark overall as not fully successful
@@ -377,8 +454,11 @@ Examples:
   captioner video.mp4 -l zho eng
   captioner video.mp4 --force
   
-  # Process all MP4 files in a directory
+  # Process all video files in a directory (mp4, m4v, mkv, avi, mov, ts)
   captioner /path/to/movies/
+  
+  # Machine-translate missing Chinese subtitles from existing English subtitles
+  captioner /path/to/movies/ --translate
   
   # Sync existing subtitle
   captioner video.mp4 -i subtitles.srt
@@ -389,7 +469,7 @@ Examples:
     
     parser.add_argument(
         "video",
-        help="Video file or directory of MP4 files"
+        help="Video file or directory of video files (mp4, m4v, mkv, avi, mov, ts)"
     )
     
     parser.add_argument(
@@ -437,7 +517,7 @@ Examples:
     
     parser.add_argument(
         "--vad",
-        choices=["webrtc", "subs_then_webrtc", "silero"],
+        choices=["webrtc", "subs_then_webrtc", "silero", "auditok", "subs_then_auditok"],
         default="subs_then_webrtc",
         help="Voice activity detection method (default: subs_then_webrtc)"
     )
@@ -473,6 +553,12 @@ Examples:
     )
     
     parser.add_argument(
+        "--translate",
+        action="store_true",
+        help="Machine-translate missing subtitles from existing English subtitles using DeepL"
+    )
+    
+    parser.add_argument(
         "--config",
         help="Path to config file (default: ~/.config/captioner/config.json)"
     )
@@ -483,7 +569,11 @@ Examples:
     setup_logging(args.verbose, args.debug)
     
     # Execute main command
-    return main_command(args)
+    try:
+        return main_command(args)
+    except KeyboardInterrupt:
+        print(_yellow("\n⚠ Interrupted by user"))
+        return 130
 
 
 if __name__ == "__main__":
