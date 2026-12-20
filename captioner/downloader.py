@@ -110,6 +110,23 @@ class SubtitleDownloader:
             
             results = []
             
+            SUBTITLE_EXTS = ('.srt', '.ass', '.ssa', '.sub', '.vtt')
+            
+            def _saved_path(lang_code):
+                """Locate the file subliminal actually wrote.
+
+                save_subtitles keeps the subtitle's original format, so the
+                extension may be .srt/.ass/.ssa/etc rather than .srt.
+                """
+                pattern = f"{video_path.stem}.{lang_code}.*"
+                candidates = [
+                    p for p in video_path.parent.glob(pattern)
+                    if p.suffix.lower() in SUBTITLE_EXTS
+                ]
+                if not candidates:
+                    return None
+                return max(candidates, key=lambda p: p.stat().st_mtime)
+            
             if download_multiple:
                 # Download one subtitle per language
                 downloaded_langs = set()
@@ -118,14 +135,13 @@ class SubtitleDownloader:
                     if lang_code not in downloaded_langs:
                         # Save subtitle (subliminal saves next to video with language code)
                         save_subtitles(video, [subtitle], encoding='utf-8')
-                        # subliminal saves to video.{lang}.srt
-                        subtitle_path = video_path.with_suffix(f'.{lang_code}.srt')
-                        if subtitle_path.exists():
+                        subtitle_path = _saved_path(lang_code)
+                        if subtitle_path:
                             results.append((subtitle_path, lang_code))
                             downloaded_langs.add(lang_code)
                             logger.info(f"Saved subtitle: {subtitle_path}")
                         else:
-                            logger.warning(f"Subtitle not found at expected path: {subtitle_path}")
+                            logger.warning(f"Subtitle not found after save for language {lang_code}")
             else:
                 # Download only the best subtitle
                 best_subtitle = subtitles[video][0]
@@ -133,13 +149,12 @@ class SubtitleDownloader:
                 
                 # Save subtitle (subliminal saves next to video with language code)
                 save_subtitles(video, [best_subtitle], encoding='utf-8')
-                # subliminal saves to video.{lang}.srt
-                subtitle_path = video_path.with_suffix(f'.{lang_code}.srt')
-                if subtitle_path.exists():
+                subtitle_path = _saved_path(lang_code)
+                if subtitle_path:
                     results.append((subtitle_path, lang_code))
                     logger.info(f"Saved subtitle: {subtitle_path}")
                 else:
-                    logger.warning(f"Subtitle not found at expected path: {subtitle_path}")
+                    logger.warning(f"Subtitle not found after save for language {lang_code}")
                     return []
             
             return results

@@ -3,6 +3,7 @@
 import argparse
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -130,6 +131,33 @@ def _mark_as_synced(subtitle_path: Path):
     marker.write_text(f"synced_at={datetime.now().isoformat()}\n")
 
 
+def _ensure_srt(subtitle_path: Path):
+    """Return (path, temp_path) where path is an .srt usable by ffsubsync.
+
+    ffsubsync only accepts SubRip input. Non-.srt files (.ass/.ssa/.sub)
+    are converted to a temp .srt via ffmpeg; temp_path is None for .srt
+    input and must be deleted by the caller otherwise.
+    """
+    if subtitle_path.suffix.lower() == '.srt':
+        return subtitle_path, None
+    fd, tmp = tempfile.mkstemp(suffix='.srt', dir=str(subtitle_path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp)
+    try:
+        r = subprocess.run(
+            ['ffmpeg', '-y', '-v', 'error',
+             '-i', str(subtitle_path), str(tmp_path)],
+            capture_output=True, text=True)
+    except FileNotFoundError:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError('ffmpeg not found; required to convert subtitle to .srt')
+    if r.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f'failed to convert {subtitle_path.name} to .srt: {r.stderr.strip()}')
+    return tmp_path, tmp_path
+
+
 def _machine_marker_path(subtitle_path: Path) -> Path:
     """Path to the sidecar marker indicating a subtitle is machine-translated."""
     return subtitle_path.with_suffix(subtitle_path.suffix + '.machine-translated')
@@ -168,11 +196,13 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
             fd, temp_path = mkstemp(suffix='.srt', dir=str(existing_path.parent))
             os.close(fd)
             temp_output = Path(temp_path)
+            conv_temp = None
             
             try:
+                sync_input, conv_temp = _ensure_srt(existing_path)
                 result = engine.sync(
                     reference_path=video_path,
-                    subtitle_path=existing_path,
+                    subtitle_path=sync_input,
                     output_path=temp_output,
                     progress_handler=progress_handler if show_progress else None,
                     max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
@@ -195,6 +225,8 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
                 raise
             finally:
                 temp_output.unlink(missing_ok=True)
+                if conv_temp:
+                    conv_temp.unlink(missing_ok=True)
             continue
         
         # Download subtitle for this language
@@ -230,12 +262,14 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
         fd, temp_path = tempfile.mkstemp(suffix='.srt', dir=str(output_path.parent))
         os.close(fd)
         temp_output = Path(temp_path)
+        conv_temp = None
         
         # Sync the downloaded subtitle
         try:
+            sync_input, conv_temp = _ensure_srt(subtitle_path)
             result = engine.sync(
                 reference_path=video_path,
-                subtitle_path=subtitle_path,
+                subtitle_path=sync_input,
                 output_path=temp_output,
                 progress_handler=progress_handler if show_progress else None,
                 max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
@@ -244,10 +278,17 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
         except KeyboardInterrupt:
             print(_yellow("\n⚠ Interrupted during sync"))
             temp_output.unlink(missing_ok=True)
+            if conv_temp:
+                conv_temp.unlink(missing_ok=True)
             raise
         except Exception:
             temp_output.unlink(missing_ok=True)
+            if conv_temp:
+                conv_temp.unlink(missing_ok=True)
             raise
+        finally:
+            if conv_temp:
+                conv_temp.unlink(missing_ok=True)
         
         if result.success:
             temp_output.replace(output_path)
@@ -332,14 +373,19 @@ def main_command(args):
         show_progress = args.debug and not args.no_progress
         
         # Perform synchronization
-        result = engine.sync(
-            reference_path=video_path,
-            subtitle_path=subtitle_path,
-            output_path=output_path,
-            progress_handler=progress_handler if show_progress else None,
-            max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
-            vad=args.vad or config.vad,
-        )
+        sync_input, conv_temp = _ensure_srt(subtitle_path)
+        try:
+            result = engine.sync(
+                reference_path=video_path,
+                subtitle_path=sync_input,
+                output_path=output_path,
+                progress_handler=progress_handler if show_progress else None,
+                max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
+                vad=args.vad or config.vad,
+            )
+        finally:
+            if conv_temp:
+                conv_temp.unlink(missing_ok=True)
         
         if args.debug:
             print()  # New line after progress
