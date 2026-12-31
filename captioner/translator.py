@@ -83,7 +83,7 @@ class DeepLTranslator:
             "source_lang": source_lang,
             "target_lang": target_lang,
             "preserve_formatting": "1",
-            "tag_handling": "xml",
+            "tag_handling": "html",
             "text": chunk,
         }
 
