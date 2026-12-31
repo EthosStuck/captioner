@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 from datetime import datetime
 
+import srt
+
 from .engines import FFSubsyncEngine
 from .confidence import ConfidenceAnalyzer
 from .report import ReportGenerator
@@ -174,21 +176,208 @@ def _mark_as_machine_translated(subtitle_path: Path):
     marker.write_text(f"machine_translated_at={datetime.now().isoformat()}\n")
 
 
+_SUBTITLE_SUFFIXES = {'.srt', '.ass', '.ssa', '.sub'}
+
+
+def _prepare_sync_input(path: Path):
+    """Return (path, temp_path) usable as ffsubsync input.
+
+    Subtitle files are converted to .srt when needed; other files (e.g. video)
+    are returned unchanged with temp_path=None.
+    """
+    if path.suffix.lower() in _SUBTITLE_SUFFIXES:
+        return _ensure_srt(path)
+    return path, None
+
+
+def _run_sync(engine, reference_path: Path, subtitle_path: Path, output_path: Path,
+              args, config, show_progress: bool):
+    """Sync subtitle_path against reference_path (video or subtitle file)."""
+    sub_input, conv_sub = _prepare_sync_input(subtitle_path)
+    ref_input, conv_ref = _prepare_sync_input(reference_path)
+    try:
+        return engine.sync(
+            reference_path=ref_input,
+            subtitle_path=sub_input,
+            output_path=output_path,
+            progress_handler=progress_handler if show_progress else None,
+            max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
+            vad=args.vad or config.vad,
+        )
+    finally:
+        for conv in (conv_sub, conv_ref):
+            if conv:
+                conv.unlink(missing_ok=True)
+
+
+def _synced_reference_candidates(video_path: Path, exclude: Path) -> List[Path]:
+    """Already-synced subtitles in other languages, usable as alignment references."""
+    refs = []
+    for lang in ('eng', 'zho'):
+        candidate = _find_existing_subtitle(video_path, lang)
+        if candidate is not None and candidate != exclude and _is_already_synced(candidate):
+            refs.append(candidate)
+    return refs
+
+
+def _sync_with_fallback(engine, video_path: Path, subtitle_path: Path, output_path: Path,
+                        args, config, show_progress: bool):
+    """Sync subtitle_path, preferring already-synced subtitles as the reference.
+
+    ffsubsync's video alignment can produce false positives *and* false
+    negatives when the input subtitle's cue segmentation differs from the
+    speech envelope (e.g. fansubs with merged cues). Aligning against an
+    already-synced subtitle is fast (no audio decode) and far more reliable.
+    Falls back to video alignment when no synced reference exists or it fails.
+    """
+    for ref in _synced_reference_candidates(video_path, subtitle_path):
+        result = _run_sync(engine, ref, subtitle_path, output_path, args, config, show_progress)
+        if result.success:
+            logging.getLogger(__name__).info(
+                f"synced {subtitle_path.name} via reference subtitle {ref.name}"
+            )
+            return result
+    return _run_sync(engine, video_path, subtitle_path, output_path, args, config, show_progress)
+
+
+# A synced subtitle whose last cue ends this many seconds before the video ends
+# is treated as truncated (covers long credit rolls without false positives).
+_TAIL_TOLERANCE_SECONDS = 600
+
+
+def _probe_video_duration(video_path: Path) -> Optional[float]:
+    """Return video duration in seconds, or None if it cannot be determined."""
+    try:
+        r = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'default=nk=1:nw=1', str(video_path)],
+            capture_output=True, text=True, timeout=30)
+        return float(r.stdout.strip())
+    except Exception:
+        return None
+
+
+def _subtitle_last_end(subtitle_path: Path) -> Optional[float]:
+    """Return the last cue's end time in seconds, or None if unknown."""
+    conv_temp = None
+    try:
+        srt_path, conv_temp = _ensure_srt(subtitle_path)
+        ends = [s.end.total_seconds() for s in srt.parse(
+            srt_path.read_text(encoding='utf-8-sig', errors='replace')) if s.content.strip()]
+        return max(ends) if ends else None
+    except Exception:
+        return None
+    finally:
+        if conv_temp:
+            conv_temp.unlink(missing_ok=True)
+
+
+def _is_subtitle_complete(subtitle_path: Path, video_duration: Optional[float]) -> bool:
+    """Return True if the subtitle plausibly covers the whole video.
+
+    Unknown duration or unparseable subtitles are treated as complete so we
+    never regress on files we can't inspect.
+    """
+    if video_duration is None:
+        return True
+    last_end = _subtitle_last_end(subtitle_path)
+    if last_end is None:
+        return True
+    return last_end >= video_duration - _TAIL_TOLERANCE_SECONDS
+
+
+def _incomplete_marker_path(subtitle_path: Path) -> Path:
+    """Path to the sidecar marker recording that a subtitle is known-incomplete."""
+    return subtitle_path.with_suffix(subtitle_path.suffix + '.incomplete')
+
+
+def _is_incomplete_marked(subtitle_path: Path) -> bool:
+    return _incomplete_marker_path(subtitle_path).exists()
+
+
+def _mark_incomplete(subtitle_path: Path, last_end: Optional[float], video_duration: Optional[float]):
+    marker = _incomplete_marker_path(subtitle_path)
+    marker.write_text(
+        f"incomplete_at={datetime.now().isoformat()}\n"
+        f"last_end={last_end}\nvideo_duration={video_duration}\n")
+
+
+def _clear_incomplete(subtitle_path: Path):
+    _incomplete_marker_path(subtitle_path).unlink(missing_ok=True)
+
+
 def _process_video(video_path: Path, languages: List[str], args, config, downloader, engine, translator=None):
     """Download and sync missing subtitles for a single video."""
     show_progress = args.debug and not args.no_progress
     statuses = []
-    
+    video_duration = _probe_video_duration(video_path)
+
     for language in languages:
         if not args.debug:
             print(f"→ {video_path.name}: {language}", flush=True)
         existing_path = _find_existing_subtitle(video_path, language)
-        
-        # If a synced subtitle already exists, skip it unless force
+
+        # If a synced subtitle already exists, skip it unless force — but first
+        # check it actually covers the whole video (fansubs are sometimes
+        # truncated mid-film).
         if existing_path and not args.force and _is_already_synced(existing_path):
-            statuses.append((language, 'synced', existing_path))
+            if _is_subtitle_complete(existing_path, video_duration):
+                statuses.append((language, 'synced', existing_path))
+                continue
+            if _is_incomplete_marked(existing_path):
+                statuses.append((language, 'incomplete', existing_path))
+                continue
+
+            # Try to download a more complete replacement. Snapshot the existing
+            # file first: subliminal may save the download over the same path.
+            last_end = _subtitle_last_end(existing_path)
+            original_bytes = existing_path.read_bytes()
+            downloaded = downloader.download_subtitles(
+                video_path=video_path,
+                languages=[language],
+                min_score=args.min_score or config.min_score,
+                force=True,
+                download_multiple=False,
+            )
+            accepted = False
+            if downloaded:
+                cand_path, _cand_lang = downloaded[0]
+                same_file = cand_path.resolve() == existing_path.resolve()
+                try:
+                    cand_end = _subtitle_last_end(cand_path)
+                    if cand_end is not None and last_end is not None \
+                            and cand_end > last_end + 60:
+                        fd, temp_path = tempfile.mkstemp(suffix='.srt', dir=str(video_path.parent))
+                        os.close(fd)
+                        temp_output = Path(temp_path)
+                        try:
+                            result = _sync_with_fallback(
+                                engine, video_path, cand_path, temp_output, args, config, show_progress)
+                            if result.success:
+                                temp_output.replace(existing_path)
+                                _mark_as_synced(existing_path)
+                                if _is_subtitle_complete(existing_path, video_duration):
+                                    _clear_incomplete(existing_path)
+                                    statuses.append((language, 'synced', existing_path))
+                                else:
+                                    _mark_incomplete(
+                                        existing_path,
+                                        _subtitle_last_end(existing_path), video_duration)
+                                    statuses.append((language, 'incomplete', existing_path))
+                                accepted = True
+                        finally:
+                            temp_output.unlink(missing_ok=True)
+                finally:
+                    if not same_file:
+                        cand_path.unlink(missing_ok=True)
+            if not accepted:
+                if downloaded and cand_path.resolve() == existing_path.resolve():
+                    # Download overwrote the synced file; restore it
+                    existing_path.write_bytes(original_bytes)
+                _mark_incomplete(existing_path, last_end, video_duration)
+                statuses.append((language, 'incomplete', existing_path))
             continue
-        
+
         # If a pre-existing subtitle exists but is not synced, sync it in place
         if existing_path and (args.force or not _is_already_synced(existing_path)):
             from tempfile import mkstemp
@@ -196,18 +385,9 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
             fd, temp_path = mkstemp(suffix='.srt', dir=str(existing_path.parent))
             os.close(fd)
             temp_output = Path(temp_path)
-            conv_temp = None
             
             try:
-                sync_input, conv_temp = _ensure_srt(existing_path)
-                result = engine.sync(
-                    reference_path=video_path,
-                    subtitle_path=sync_input,
-                    output_path=temp_output,
-                    progress_handler=progress_handler if show_progress else None,
-                    max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
-                    vad=args.vad or config.vad,
-                )
+                result = _sync_with_fallback(engine, video_path, existing_path, temp_output, args, config, show_progress)
                 
                 if result.success:
                     # Remove old marker if present (it will be recreated below)
@@ -225,8 +405,6 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
                 raise
             finally:
                 temp_output.unlink(missing_ok=True)
-                if conv_temp:
-                    conv_temp.unlink(missing_ok=True)
             continue
         
         # Download subtitle for this language
@@ -262,33 +440,17 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
         fd, temp_path = tempfile.mkstemp(suffix='.srt', dir=str(output_path.parent))
         os.close(fd)
         temp_output = Path(temp_path)
-        conv_temp = None
         
         # Sync the downloaded subtitle
         try:
-            sync_input, conv_temp = _ensure_srt(subtitle_path)
-            result = engine.sync(
-                reference_path=video_path,
-                subtitle_path=sync_input,
-                output_path=temp_output,
-                progress_handler=progress_handler if show_progress else None,
-                max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
-                vad=args.vad or config.vad,
-            )
+            result = _sync_with_fallback(engine, video_path, subtitle_path, temp_output, args, config, show_progress)
         except KeyboardInterrupt:
             print(_yellow("\n⚠ Interrupted during sync"))
             temp_output.unlink(missing_ok=True)
-            if conv_temp:
-                conv_temp.unlink(missing_ok=True)
             raise
         except Exception:
             temp_output.unlink(missing_ok=True)
-            if conv_temp:
-                conv_temp.unlink(missing_ok=True)
             raise
-        finally:
-            if conv_temp:
-                conv_temp.unlink(missing_ok=True)
         
         if result.success:
             temp_output.replace(output_path)
@@ -314,6 +476,8 @@ def _print_status(video_path: Path, statuses: List[Tuple[str, str, Optional[Path
             status_parts.append(_green(f"{lang} existing"))
         elif status == 'not_found':
             status_parts.append(_yellow(f"{lang} not found"))
+        elif status == 'incomplete':
+            status_parts.append(_yellow(f"{lang} incomplete"))
         elif status == 'sync_failed':
             status_parts.append(_red(f"{lang} sync failed"))
         elif status == 'translated':
@@ -373,19 +537,7 @@ def main_command(args):
         show_progress = args.debug and not args.no_progress
         
         # Perform synchronization
-        sync_input, conv_temp = _ensure_srt(subtitle_path)
-        try:
-            result = engine.sync(
-                reference_path=video_path,
-                subtitle_path=sync_input,
-                output_path=output_path,
-                progress_handler=progress_handler if show_progress else None,
-                max_offset_seconds=args.max_offset_seconds or config.max_offset_seconds,
-                vad=args.vad or config.vad,
-            )
-        finally:
-            if conv_temp:
-                conv_temp.unlink(missing_ok=True)
+        result = _sync_with_fallback(engine, video_path, subtitle_path, output_path, args, config, show_progress)
         
         if args.debug:
             print()  # New line after progress
