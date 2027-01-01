@@ -19,6 +19,8 @@ from .downloader import SubtitleDownloader
 from .config import Config
 from .translator import DeepLTranslator
 
+logger = logging.getLogger(__name__)
+
 
 def _color(text: str, code: str) -> str:
     """Return text in color if stdout is a TTY."""
@@ -306,6 +308,42 @@ def _clear_incomplete(subtitle_path: Path):
     _incomplete_marker_path(subtitle_path).unlink(missing_ok=True)
 
 
+def _auto_subtitle_path(video_path: Path, language: str) -> Path:
+    return video_path.with_suffix(f'.{language}.auto.srt')
+
+
+def _find_auto_subtitle(video_path: Path, language: str) -> Optional[Path]:
+    p = _auto_subtitle_path(video_path, language)
+    return p if p.exists() else None
+
+
+def _try_translate_fallback(video_path: Path, language: str,
+                            translator) -> Optional[Path]:
+    """Machine-translate the English subtitle into .<lang>.auto.srt.
+
+    Returns the written path, or None when translation isn't applicable
+    (no translator, non-Chinese target, no usable English .srt, or the
+    DeepL call failed).
+    """
+    if translator is None or language not in ('zho', 'zh', 'zho-Hans', 'zho-Hant'):
+        return None
+    eng_sub = _find_existing_subtitle(video_path, 'eng')
+    if eng_sub is None:
+        eng_sub = _find_existing_subtitle(video_path, 'en')
+    if eng_sub is None or eng_sub.suffix.lower() != '.srt':
+        return None
+    auto_path = _auto_subtitle_path(video_path, language)
+    try:
+        translator.translate_srt(eng_sub, auto_path)
+    except Exception as e:
+        logger.error(f"Translation failed for {video_path.name}: {e}")
+        auto_path.unlink(missing_ok=True)
+        return None
+    _mark_as_synced(auto_path)
+    _mark_as_machine_translated(auto_path)
+    return auto_path
+
+
 def _process_video(video_path: Path, languages: List[str], args, config, downloader, engine, translator=None):
     """Download and sync missing subtitles for a single video."""
     show_progress = args.debug and not args.no_progress
@@ -325,7 +363,12 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
                 statuses.append((language, 'synced', existing_path))
                 continue
             if _is_incomplete_marked(existing_path):
-                statuses.append((language, 'incomplete', existing_path))
+                auto = _find_auto_subtitle(video_path, language)
+                if auto is None:
+                    auto = _try_translate_fallback(video_path, language, translator)
+                statuses.append(
+                    (language, 'translated' if auto else 'incomplete',
+                     auto or existing_path))
                 continue
 
             # Try to download a more complete replacement. Snapshot the existing
@@ -375,7 +418,11 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
                     # Download overwrote the synced file; restore it
                     existing_path.write_bytes(original_bytes)
                 _mark_incomplete(existing_path, last_end, video_duration)
-                statuses.append((language, 'incomplete', existing_path))
+                auto = _try_translate_fallback(video_path, language, translator)
+                if auto is not None:
+                    statuses.append((language, 'translated', auto))
+                else:
+                    statuses.append((language, 'incomplete', existing_path))
             continue
 
         # If a pre-existing subtitle exists but is not synced, sync it in place
@@ -418,20 +465,10 @@ def _process_video(video_path: Path, languages: List[str], args, config, downloa
         
         if not downloaded:
             # Fallback: machine-translate from an existing English subtitle
-            if translator is not None and language in ('zho', 'zh', 'zho-Hans', 'zho-Hant'):
-                eng_sub = _find_existing_subtitle(video_path, 'eng')
-                if eng_sub is None:
-                    eng_sub = _find_existing_subtitle(video_path, 'en')
-                if eng_sub is not None and eng_sub.suffix.lower() == '.srt':
-                    auto_path = video_path.with_suffix(f'.{language}.auto.srt')
-                    try:
-                        translator.translate_srt(eng_sub, auto_path)
-                        _mark_as_synced(auto_path)
-                        _mark_as_machine_translated(auto_path)
-                        statuses.append((language, 'translated', auto_path))
-                        continue
-                    except Exception as e:
-                        logger.error(f"Translation failed for {video_path.name}: {e}")
+            auto = _try_translate_fallback(video_path, language, translator)
+            if auto is not None:
+                statuses.append((language, 'translated', auto))
+                continue
             statuses.append((language, 'not_found', None))
             continue
         
